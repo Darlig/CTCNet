@@ -8,8 +8,13 @@
 # Ack: Code taken from Pingchuan Ma: https://github.com/mpc001/Lipreading_using_Temporal_Convolutional_Networks
 
 import cv2
+import os
 import numpy as np                                                               
 from skimage import transform as tf
+
+# Avoid locale-dependent UnicodeDecodeError inside numpy.testing import path.
+os.environ["LC_ALL"] = "C"
+os.environ["LANG"] = "C"
 
 # -- Landmark interpolation:
 def linear_interpolate(landmarks, start_idx, stop_idx):

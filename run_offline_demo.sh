@@ -4,13 +4,19 @@ set -euo pipefail
 
 CONF_DIR="local/vox2_10w_conf_64_64_3_adamw_1e-1_blocks16_pretrain_test.yml"
 VIDEO_PATH="./test_videos/interview.mp4"
-OUTPUT_DIR="outputs/offline/interview"
+OUTPUT_DIR=""
 AUDIO_PATH="./test_videos/interview.wav"
 MOUTHROI_DIR=""
 NUM_SPEAKERS=2
 MODEL_PATH="pretrained_model/vox2_best_model.pt"
 SCALAR_FACE_DETECTION="1.5"
 DETECT_EVERY_N_FRAME="8"
+
+if command -v python >/dev/null 2>&1; then
+    PYTHON_BIN="python"
+else
+    PYTHON_BIN="python3"
+fi
 
 usage() {
     echo "Usage: $0 [options]"
@@ -80,30 +86,33 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+if [[ -z "$OUTPUT_DIR" ]]; then
+    OUTPUT_DIR="outputs/offline/$(basename "${VIDEO_PATH%.*}")"
+fi
+
 if [[ -z "$MOUTHROI_DIR" ]]; then
     MOUTHROI_DIR="$OUTPUT_DIR/mouthroi"
 fi
 
-TMP_VIDEO_PATH="${VIDEO_PATH%.*}25fps.${VIDEO_PATH##*.}"
+PREPARED_VIDEO_PATH="$OUTPUT_DIR/$(basename "$VIDEO_PATH")"
 
 mkdir -p "$OUTPUT_DIR"
 
-ffmpeg -i "$VIDEO_PATH" -filter:v fps=fps=25 "$TMP_VIDEO_PATH"
-mv "$TMP_VIDEO_PATH" "$VIDEO_PATH"
-python ./utils/detectFaces.py \
-    --video_input_path "$VIDEO_PATH" \
+ffmpeg -y -i "$VIDEO_PATH" -filter:v fps=fps=25 "$PREPARED_VIDEO_PATH"
+"$PYTHON_BIN" ./utils/detectFaces.py \
+    --video_input_path "$PREPARED_VIDEO_PATH" \
     --output_path "$OUTPUT_DIR/" \
     --number_of_speakers "$NUM_SPEAKERS" \
     --scalar_face_detection "$SCALAR_FACE_DETECTION" \
     --detect_every_N_frame "$DETECT_EVERY_N_FRAME"
-python ./utils/crop_mouth_from_video.py \
+"$PYTHON_BIN" ./utils/crop_mouth_from_video.py \
     --video-direc "$OUTPUT_DIR/faces/" \
     --landmark-direc "$OUTPUT_DIR/landmark/" \
     --save-direc "$MOUTHROI_DIR/" \
     --convert-gray \
-    --filename-path "$OUTPUT_DIR/filename_input/$(basename "${VIDEO_PATH%.*}").csv"
+    --filename-path "$OUTPUT_DIR/filename_input/$(basename "${PREPARED_VIDEO_PATH%.*}").csv"
 
-python eval_singlevideo_test.py \
+"$PYTHON_BIN" eval_singlevideo_test.py \
     --conf_dir "$CONF_DIR" \
     --audio_path "$AUDIO_PATH" \
     --mouthroi_dir "$MOUTHROI_DIR" \

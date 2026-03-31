@@ -13,6 +13,8 @@ Usage:
         [--show_preview] [--no_playback]
 """
 
+from __future__ import annotations
+
 import os
 import sys
 import math
@@ -75,10 +77,10 @@ class ModelBundle:
         self.audiomodel.load_state_dict(ckpt)
         self.videomodel = VideoModel(**conf["videonet"])
 
-        self.audiomodel.eval().to(device)
-        self.videomodel.eval().to(device)
-        torch.no_grad().__enter__()
-
+        self.audiomodel.eval()
+        self.audiomodel.to(device)
+        self.videomodel.eval()
+        self.videomodel.to(device)
         self.val_pipeline = get_preprocessing_pipelines()["val"]
 
     def separate(self, audio_np: np.ndarray, mouth_roi: np.ndarray) -> np.ndarray:
@@ -87,12 +89,13 @@ class ModelBundle:
         mouth_roi: uint8  ndarray [T_frames, 96, 96]  (grayscale)
         Returns  : float32 ndarray [T_samples]
         """
-        mouth   = self.val_pipeline(mouth_roi)                              # [T, 88, 88] float
-        mouth_t = torch.from_numpy(mouth).unsqueeze(0).unsqueeze(1).float().to(self.device)
-        audio_t = torch.from_numpy(audio_np).to(self.device)
-        mouth_emb   = self.videomodel(mouth_t)                              # [1, 256, T]
-        est_sources = self.audiomodel(audio_t[None, None], mouth_emb)      # [1, 1, T]
-        return est_sources.squeeze(0).squeeze(0).cpu().numpy()
+        with torch.no_grad():
+            mouth   = self.val_pipeline(mouth_roi)                              # [T, 88, 88] float
+            mouth_t = torch.from_numpy(mouth).unsqueeze(0).unsqueeze(1).float().to(self.device)
+            audio_t = torch.from_numpy(audio_np).to(self.device)
+            mouth_emb   = self.videomodel(mouth_t)                              # [1, 256, T]
+            est_sources = self.audiomodel(audio_t[None, None], mouth_emb)      # [1, 1, T]
+            return est_sources.squeeze(0).squeeze(0).cpu().numpy()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -132,10 +135,11 @@ class FaceTracker:
 
     def __init__(self, device: torch.device, detect_every_n: int = 8):
         self.detect_every_n = detect_every_n
-        dev_str = str(device)
-        self.mtcnn = MTCNN(keep_all=True, device=device)
+        # Force CPU for face detection/landmark models to save GPU memory for CTCNet
+        cpu = torch.device("cpu")
+        self.mtcnn = MTCNN(keep_all=True, device=cpu)
         self.fa    = face_alignment.FaceAlignment(
-            face_alignment.LandmarksType.TWO_D, flip_input=False, device=dev_str)
+            face_alignment.LandmarksType.TWO_D, flip_input=False, device="cpu")
         self._frame_idx   = 0
         self._prev_boxes  = []   # list of [x1,y1,x2,y2]
 

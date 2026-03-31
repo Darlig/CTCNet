@@ -129,12 +129,23 @@ class FaceTracker:
     MTCNN-based face detection every N frames, IOU tracking between frames,
     face_alignment 68-pt landmarks on each face crop.
 
+    Two modes:
+      - Search mode (initial / after primary silence): landmark all faces to enable
+        full speaker re-selection.
+      - Tracking mode (normal): landmark only the current primary speaker's face.
+        Monitors primary lip activity; reverts to search mode after silence_sec of
+        inactivity (lip_s < silence_threshold).
+
     update() returns list of dicts:
       {"box": [x1,y1,x2,y2], "landmarks": ndarray[68,2], "face_crop_bgr": ndarray[224,224,3]}
     """
 
-    def __init__(self, device: torch.device, detect_every_n: int = 8):
-        self.detect_every_n = detect_every_n
+    def __init__(self, device: torch.device, detect_every_n: int = 8, max_faces: int = 2,
+                 silence_sec: float = 2.0, silence_threshold: float = 0.5):
+        self.detect_every_n      = detect_every_n
+        self.max_faces           = max_faces
+        self.silence_sec         = silence_sec
+        self.silence_threshold   = silence_threshold
         # Force CPU for face detection/landmark models to save GPU memory for CTCNet
         cpu = torch.device("cpu")
         self.mtcnn = MTCNN(keep_all=True, device=cpu)
@@ -143,8 +154,11 @@ class FaceTracker:
         self._frame_idx        = 0
         self._prev_boxes       = []   # list of [x1,y1,x2,y2]
         self._cached_landmarks = []   # cached per-slot landmarks (reused between detections)
+        self._search_mode      = True   # start in search mode until primary is known
+        self._silence_start    = None
+        self._primary_lip_hist = deque(maxlen=8)
 
-    def update(self, bgr_frame: np.ndarray):
+    def update(self, bgr_frame: np.ndarray, primary_slot: int = -1):
         h, w = bgr_frame.shape[:2]
         run_landmarks = (self._frame_idx % self.detect_every_n == 0)
 
@@ -153,10 +167,28 @@ class FaceTracker:
             det, _ = self.mtcnn.detect(pil)
             if det is not None and len(det) > 0:
                 new_boxes = [_clamp_box(b, w, h) for b in det.tolist()]
+                # Keep only the max_faces closest to the center to bound landmark cost
+                if len(new_boxes) > self.max_faces:
+                    cx, cy = w / 2, h / 2
+                    new_boxes = sorted(new_boxes,
+                        key=lambda b: ((b[0]+b[2])/2 - cx)**2 + ((b[1]+b[3])/2 - cy)**2
+                    )[:self.max_faces]
                 if self._prev_boxes:
                     new_boxes = self._match(new_boxes, self._prev_boxes)
                 self._prev_boxes = new_boxes
         self._frame_idx += 1
+
+        # Determine which faces need fresh landmark detection this frame.
+        # Search mode: all faces (so SpeakerSelector can do full re-evaluation).
+        # Tracking mode: only the primary speaker's face.
+        if run_landmarks and self._prev_boxes:
+            valid_primary = (0 <= primary_slot < len(self._prev_boxes))
+            if self._search_mode or not valid_primary:
+                lm_targets = set(range(len(self._prev_boxes)))
+            else:
+                lm_targets = {primary_slot}
+        else:
+            lm_targets = set()
 
         results = []
         for i, box in enumerate(self._prev_boxes):
@@ -167,7 +199,7 @@ class FaceTracker:
                 continue
             crop_bgr         = bgr_frame[y1:y2, x1:x2]
             crop_bgr_resized = cv2.resize(crop_bgr, (FACE_CROP_SIZE, FACE_CROP_SIZE))
-            if run_landmarks:
+            if i in lm_targets:
                 crop_rgb = cv2.cvtColor(crop_bgr_resized, cv2.COLOR_BGR2RGB)
                 preds    = self.fa.get_landmarks(crop_rgb)
                 lm = np.zeros((68, 2), dtype=np.float32) if preds is None \
@@ -184,6 +216,38 @@ class FaceTracker:
                 "landmarks":     lm,
                 "face_crop_bgr": crop_bgr_resized,  # 224×224 BGR, for warp_img
             })
+
+        # Update silence detection and mode switching based on primary lip activity.
+        valid_primary = (0 <= primary_slot < len(results))
+        if valid_primary:
+            mouth_y = results[primary_slot]["landmarks"][MOUTH_START:MOUTH_STOP, 1]
+            self._primary_lip_hist.append(mouth_y)
+            lip_s = float(np.std(list(self._primary_lip_hist))) \
+                    if len(self._primary_lip_hist) >= 2 else 0.0
+
+            if self._search_mode:
+                # Exit search mode once the primary speaker shows lip activity
+                if lip_s > self.silence_threshold:
+                    self._search_mode  = False
+                    self._silence_start = None
+                    self._primary_lip_hist.clear()
+            else:
+                # Tracking mode: watch for silence
+                if lip_s < self.silence_threshold:
+                    if self._silence_start is None:
+                        self._silence_start = time.monotonic()
+                    elif time.monotonic() - self._silence_start >= self.silence_sec:
+                        # Primary has been silent long enough — trigger re-selection
+                        self._search_mode       = True
+                        self._silence_start     = None
+                        self._primary_lip_hist.clear()
+                else:
+                    self._silence_start = None
+        else:
+            # No valid primary — stay in search mode
+            self._search_mode   = True
+            self._silence_start = None
+
         return results
 
     @staticmethod
@@ -480,7 +544,7 @@ class VideoProcessingThread(threading.Thread):
                 continue
 
             h, w  = frame.shape[:2]
-            faces = self.face_tracker.update(frame)
+            faces = self.face_tracker.update(frame, self.speaker_sel.current_slot)
             slot  = self.speaker_sel.select(faces, w, h, self.mouth_extractor)
 
             patch  = None
@@ -679,6 +743,12 @@ def parse_args():
         help="sounddevice output device index")
     p.add_argument("--detect_every_n", type=int,   default=8,
         help="Run MTCNN face detection every N frames")
+    p.add_argument("--max_faces",      type=int,   default=2,
+        help="Max faces to track (keeps closest to center); bounds landmark detection cost")
+    p.add_argument("--silence_sec",   type=float, default=2.0,
+        help="Seconds of primary-speaker silence before triggering re-selection")
+    p.add_argument("--silence_threshold", type=float, default=0.5,
+        help="Lip-activity std threshold below which primary is considered silent")
     p.add_argument("--window_sec",     type=float, default=3.0,
         help="CTCNet processing window length in seconds")
     p.add_argument("--hop_sec",        type=float, default=1.0,
@@ -718,7 +788,10 @@ def main():
     output_q   = queue.Queue(maxsize=20)
     preview_q  = queue.Queue(maxsize=5) if args.show_preview else None
 
-    face_tracker    = FaceTracker(device, detect_every_n=args.detect_every_n)
+    face_tracker    = FaceTracker(device, detect_every_n=args.detect_every_n,
+                                  max_faces=args.max_faces,
+                                  silence_sec=args.silence_sec,
+                                  silence_threshold=args.silence_threshold)
     speaker_sel     = SpeakerSelector(
         switch_threshold=args.switch_threshold,
         min_switch_sec=args.min_switch_sec)

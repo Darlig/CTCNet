@@ -118,7 +118,7 @@ self.fa = face_alignment.FaceAlignment(..., device="cpu")
 
 ## 待办 / 可继续的方向
 
-- [ ] 验证 passthrough + show_preview 模式下音画同步是否已改善（修复已合入但用户尚未实测确认）
+- [x] 验证 passthrough + show_preview 模式下音画同步是否已改善 ✅ 已确认：音画基本同步（2026-03-31 实测）
 - [ ] 非 passthrough（分离）模式下，音频比视频早约 3s 播放 —— 需要将 preview_q 的视频延迟到与 OLA 输出时间戳对齐（或接受此差异，因为分离模式本身就有固有延迟）
 - [ ] 将分离后音频输出到 ASR 管道（`--no_playback` 配合 stdout/socket）
 - [ ] 多说话人场景验证（摄像头边缘有第二人时主说话人保持稳定）
@@ -128,6 +128,7 @@ self.fa = face_alignment.FaceAlignment(..., device="cpu")
 ## 已知环境问题
 
 - 摄像头：`/dev/video0`，`camera_id=0`
-- 麦克风：`--mic_device 10`（sysdefault ALSA，支持 16kHz）
-- 显示：需要 `DISPLAY=:1 XAUTHORITY=/run/user/1000/gdm/Xauthority`
+- 麦克风：`--mic_device 17`（2K USB Camera: Audio，1 声道，16kHz）
+- 输出：`--out_device 27`（pulse，自动路由到 3.5mm 耳机，支持采样率转换）
+- 显示：需要 `DISPLAY=:2 XAUTHORITY=/run/user/1008/gdm/Xauthority`（用户 UID=1008）
 - Qt 字体警告（无害）：cv2 找不到字体目录，不影响运行

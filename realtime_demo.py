@@ -140,14 +140,16 @@ class FaceTracker:
         self.mtcnn = MTCNN(keep_all=True, device=cpu)
         self.fa    = face_alignment.FaceAlignment(
             face_alignment.LandmarksType.TWO_D, flip_input=False, device="cpu")
-        self._frame_idx   = 0
-        self._prev_boxes  = []   # list of [x1,y1,x2,y2]
+        self._frame_idx        = 0
+        self._prev_boxes       = []   # list of [x1,y1,x2,y2]
+        self._cached_landmarks = []   # cached per-slot landmarks (reused between detections)
 
     def update(self, bgr_frame: np.ndarray):
         h, w = bgr_frame.shape[:2]
-        pil  = Image.fromarray(cv2.cvtColor(bgr_frame, cv2.COLOR_BGR2RGB))
+        run_landmarks = (self._frame_idx % self.detect_every_n == 0)
 
-        if self._frame_idx % self.detect_every_n == 0:
+        if run_landmarks:
+            pil = Image.fromarray(cv2.cvtColor(bgr_frame, cv2.COLOR_BGR2RGB))
             det, _ = self.mtcnn.detect(pil)
             if det is not None and len(det) > 0:
                 new_boxes = [_clamp_box(b, w, h) for b in det.tolist()]
@@ -157,25 +159,29 @@ class FaceTracker:
         self._frame_idx += 1
 
         results = []
-        for box in self._prev_boxes:
+        for i, box in enumerate(self._prev_boxes):
             x1, y1, x2, y2 = int(box[0]), int(box[1]), int(box[2]), int(box[3])
             x1, y1 = max(0, x1), max(0, y1)
             x2, y2 = min(w, x2), min(h, y2)
             if x2 <= x1 or y2 <= y1:
                 continue
-            crop_bgr  = bgr_frame[y1:y2, x1:x2]
-            crop_rgb  = cv2.cvtColor(
-                cv2.resize(crop_bgr, (FACE_CROP_SIZE, FACE_CROP_SIZE)),
-                cv2.COLOR_BGR2RGB)
+            crop_bgr         = bgr_frame[y1:y2, x1:x2]
             crop_bgr_resized = cv2.resize(crop_bgr, (FACE_CROP_SIZE, FACE_CROP_SIZE))
-            preds = self.fa.get_landmarks(crop_rgb)
-            if preds is None:
-                landmarks = np.zeros((68, 2), dtype=np.float32)
+            if run_landmarks:
+                crop_rgb = cv2.cvtColor(crop_bgr_resized, cv2.COLOR_BGR2RGB)
+                preds    = self.fa.get_landmarks(crop_rgb)
+                lm = np.zeros((68, 2), dtype=np.float32) if preds is None \
+                     else preds[0].astype(np.float32)
+                if i < len(self._cached_landmarks):
+                    self._cached_landmarks[i] = lm
+                else:
+                    self._cached_landmarks.append(lm)
             else:
-                landmarks = preds[0].astype(np.float32)
+                lm = self._cached_landmarks[i] if i < len(self._cached_landmarks) \
+                     else np.zeros((68, 2), dtype=np.float32)
             results.append({
-                "box":          box,
-                "landmarks":    landmarks,
+                "box":           box,
+                "landmarks":     lm,
                 "face_crop_bgr": crop_bgr_resized,  # 224×224 BGR, for warp_img
             })
         return results
@@ -446,7 +452,8 @@ class VideoProcessingThread(threading.Thread):
 
     def __init__(self, video_q, patch_q, face_tracker: FaceTracker,
                  speaker_sel: SpeakerSelector, mouth_extractor: MouthROIExtractor,
-                 stop_event, show_preview: bool = False, preview_q=None):
+                 stop_event, show_preview: bool = False, preview_q=None,
+                 passthrough: bool = False):
         super().__init__(daemon=True)
         self.video_q         = video_q
         self.patch_q         = patch_q
@@ -456,12 +463,20 @@ class VideoProcessingThread(threading.Thread):
         self.stop_event      = stop_event
         self.show_preview    = show_preview
         self.preview_q       = preview_q
+        self.passthrough     = passthrough
 
     def run(self):
         while not self.stop_event.is_set():
             try:
                 ts, frame = self.video_q.get(timeout=0.1)
             except queue.Empty:
+                continue
+
+            # In passthrough mode skip all face-tracking overhead — just forward frames
+            if self.passthrough:
+                if self.show_preview and self.preview_q is not None:
+                    _q_put_drop(self.preview_q, frame)
+                _q_put_drop(self.patch_q, (ts, None))
                 continue
 
             h, w  = frame.shape[:2]
@@ -500,7 +515,8 @@ class InferenceThread(threading.Thread):
     """
 
     def __init__(self, audio_q, patch_q, output_q, model: ModelBundle,
-                 stop_event, window_sec: float = 3.0, hop_sec: float = 1.0):
+                 stop_event, window_sec: float = 3.0, hop_sec: float = 1.0,
+                 passthrough: bool = False):
         super().__init__(daemon=True)
         self.audio_q    = audio_q
         self.patch_q    = patch_q
@@ -510,11 +526,22 @@ class InferenceThread(threading.Thread):
         self.win_sam    = int(window_sec * SAMPLE_RATE)
         self.hop_sam    = int(hop_sec    * SAMPLE_RATE)
         self.win_fr     = int(window_sec * VIDEO_FPS)
+        self.passthrough = passthrough
         self._audio_buf = np.zeros(0, dtype=np.float32)
         self._patch_buf = deque()   # (timestamp, patch_or_None)
         self._oa        = OverlapAddBuffer(self.win_sam, self.hop_sam)
 
     def run(self):
+        if self.passthrough:
+            # Direct passthrough: bypass OLA entirely, forward audio with minimal latency
+            while not self.stop_event.is_set():
+                try:
+                    _, samples = self.audio_q.get(timeout=0.05)
+                    _q_put_drop(self.output_q, samples)
+                except queue.Empty:
+                    continue
+            return
+
         while not self.stop_event.is_set():
             self._drain_audio()
             self._drain_patches()
@@ -664,6 +691,8 @@ def parse_args():
         help="Show webcam window with face-box overlay (press q to quit)")
     p.add_argument("--no_playback", action="store_true",
         help="Suppress audio output (useful when piping to ASR)")
+    p.add_argument("--passthrough", action="store_true",
+        help="Output raw mixed audio without separation (bypass CTCNet)")
     p.add_argument("--list_devices", action="store_true",
         help="Print available audio devices and exit")
     return p.parse_args()
@@ -699,10 +728,12 @@ def main():
     audio_cap    = AudioCapture(audio_q, device=args.mic_device)
     vproc_thread = VideoProcessingThread(
         video_q, patch_q, face_tracker, speaker_sel, mouth_extractor,
-        stop_event, show_preview=args.show_preview, preview_q=preview_q)
+        stop_event, show_preview=args.show_preview, preview_q=preview_q,
+        passthrough=args.passthrough)
     inf_thread   = InferenceThread(
         audio_q, patch_q, output_q, model_bundle, stop_event,
-        window_sec=args.window_sec, hop_sec=args.hop_sec)
+        window_sec=args.window_sec, hop_sec=args.hop_sec,
+        passthrough=args.passthrough)
 
     player = None
     if not args.no_playback:
